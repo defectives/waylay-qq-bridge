@@ -49,7 +49,12 @@ RUN set -e; \
         groupmod -n "${USER_NAME}" node; \
         usermod  -l "${USER_NAME}" -d "/home/${USER_NAME}" -m node; \
     fi; \
-    chown -R "${APP_UID}:${APP_GID}" "/home/${USER_NAME}"
+    chown -R "${APP_UID}:${APP_GID}" "/home/${USER_NAME}" && \
+    install -d \
+    -o "${APP_UID}" \
+    -g "${APP_GID}" \
+    -m 0750 \
+    "/home/${USER_NAME}/.config/QQ"
 
 # Persist /etc/machine-id (and dbus machine-id) inside the mounted QQ data volume
 # so container recreations and image upgrades preserve a stable device identity.
