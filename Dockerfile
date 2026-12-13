@@ -76,6 +76,9 @@ RUN node -e " \
 "
 COPY --chmod=755 startup.sh /startup.sh
 
+# Allow the runtime user to traverse /root for mounted files.
+RUN chmod 711 /root
+
 # Hand /app to the runtime user, then drop privileges for everything below.
 RUN install -d -o ${USER_NAME} -g ${USER_NAME} /app/qq-bridge
 WORKDIR /app/qq-bridge
