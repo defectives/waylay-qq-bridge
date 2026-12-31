@@ -22,6 +22,27 @@ function withTimeout(promise, ms) {
   ]).finally(() => clearTimeout(timer));
 }
 
+// Callers decide whether to cache profile hits and how to handle a missing UID.
+async function lookupProfileUid(bridge, uin, { cache, timeoutMs } = {}) {
+  let uid;
+  try {
+    const request = bridge.session.getProfileService().getUidByUin("FriendsServiceImpl", [uin]);
+    const result = await (timeoutMs ? withTimeout(request, timeoutMs) : request);
+    uid = result?.uidInfo?.get(uin);
+    if (uid) cache?.recordUinUid(uin, uid);
+  } catch {}
+  return uid;
+}
+
+function sendProfileLike(bridge, uid, times) {
+  return bridge.session.getProfileLikeService().setBuddyProfileLike({
+    friendUid: uid,
+    sourceId: 71,
+    doLikeCount: times,
+    doLikeTollCount: 0,
+  });
+}
+
 const handlers = {};
 
 // ---- Meta / Info ----
@@ -285,15 +306,7 @@ handlers.send_group_msg = async (params, bridge, eventTranslator) => {
 handlers.send_private_msg = async (params, bridge, eventTranslator) => {
   const userId = String(params.user_id || "");
   // Convert UIN to UID for NT API (C2C requires UID)
-  let peerUid = eventTranslator.getUidByUin(userId);
-  if (!peerUid) {
-    // Try profile service
-    try {
-      const profileService = bridge.session.getProfileService();
-      const result = await profileService.getUidByUin("FriendsServiceImpl", [userId]);
-      peerUid = result?.uidInfo?.get(userId) || null;
-    } catch {}
-  }
+  let peerUid = eventTranslator.getUidByUin(userId) || await lookupProfileUid(bridge, userId);
   if (!peerUid) {
     // Try buddy service with getUserDetailInfoByUin
     try {
@@ -319,7 +332,28 @@ handlers.send_private_msg = async (params, bridge, eventTranslator) => {
   return await sendMessage(peer, params.message, bridge, eventTranslator);
 };
 
-async function sendMessage(peer, message, bridge, eventTranslator) {
+// Sends to one peer are serialized: waitForSendMsg matches by chatType:peerUid, so two
+// concurrent sends (v11 + v12 adapters, or two calls in one adapter) could otherwise
+// consume each other's onAddSendMsg and return the wrong msgId.
+const _peerSendChains = new Map();
+
+function serializePeerSend(key, task) {
+  const previous = _peerSendChains.get(key) || Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(() => {}, () => {});
+  _peerSendChains.set(key, tail);
+  tail.then(() => {
+    if (_peerSendChains.get(key) === tail) _peerSendChains.delete(key);
+  });
+  return run;
+}
+
+async function sendMessage(peer, message, bridge, eventTranslator, options = {}) {
+  const key = `${peer.chatType}:${peer.peerUid}`;
+  return serializePeerSend(key, () => _sendMessage(peer, message, bridge, eventTranslator, options));
+}
+
+async function _sendMessage(peer, message, bridge, eventTranslator, options = {}) {
   if (!bridge.session) throw new Error("Session not ready");
 
   // Build UID+name resolver for @ mentions (async pre-resolve, then sync pass to converter)
@@ -330,7 +364,7 @@ async function sendMessage(peer, message, bridge, eventTranslator) {
     const uin = String(seg.data?.qq || "");
     if (!uin || atResolveMap.has(uin)) continue;
 
-    // 1. Check cached group member info
+    // Check cached group member info
     if (peer.chatType === 2) {
       const member = eventTranslator.getGroupMember(peer.peerUid, uin);
       if (member?.uid) {
@@ -339,19 +373,7 @@ async function sendMessage(peer, message, bridge, eventTranslator) {
       }
     }
 
-    // 2. Check UIN→UID cache
-    let uid = eventTranslator.getUidByUin(uin);
-
-    // 3. Async fallback: profile service lookup
-    if (!uid) {
-      try {
-        const r = await bridge.session.getProfileService().getUidByUin("FriendsServiceImpl", [uin]);
-        uid = r?.uidInfo?.get(uin) || null;
-        if (uid) eventTranslator.recordUinUid(uin, uid);
-      } catch {}
-    }
-
-    // 4. Get display name from profile if we have uid
+    const uid = eventTranslator.getUidByUin(uin) || await lookupProfileUid(bridge, uin, { cache: eventTranslator });
     let name = null;
     if (uid && peer.chatType === 2) {
       try {
@@ -365,7 +387,7 @@ async function sendMessage(peer, message, bridge, eventTranslator) {
   }
 
   const uidResolver = atResolveMap.size > 0 ? (uin) => atResolveMap.get(uin) || { uid: "", name: null } : null;
-  const elements = await oneBotToNt(message, uidResolver);
+  const elements = await oneBotToNt(message, uidResolver, { strictVideo: bridge.session.isProtocolSession });
   if (!elements.length) throw new Error("Empty message");
 
   // Resolve reply elements: convert OneBot short ID -> real NTQQ msgId
@@ -444,6 +466,13 @@ async function sendMessage(peer, message, bridge, eventTranslator) {
     const result = await msgService.sendMsg("0", peer, elements, new Map());
     console.log("[onebot-actions] sendMsg result:", JSON.stringify(result)?.substring(0, 200));
 
+    // 明确拒绝（result 为正数）直接失败；-1 是异步媒体上传，仍走 onAddSendMsg
+    const resultCode = Number(result?.result);
+    if (options.strict && Number.isFinite(resultCode) && resultCode > 0) {
+      if (sendWaiter) sendWaiter.cancel();
+      throw new Error(result.errMsg || "发送消息被平台拒绝");
+    }
+
     // NTQQ's sendMsg usually returns { result: 0, errMsg: "" } without a msgId
     // (or -1 for async BDH media uploads); the real msgId arrives via onAddSendMsg.
     let msgId = result?.msgId || result?.result?.msgId;
@@ -462,7 +491,7 @@ async function sendMessage(peer, message, bridge, eventTranslator) {
   }
 }
 
-handlers.delete_msg = async (params, bridge, eventTranslator) => {
+function resolveRecallTarget(params, bridge, eventTranslator) {
   if (!bridge.session) return null;
   const rawId = params.message_id;
   const shortId = Number(rawId);
@@ -474,9 +503,14 @@ handlers.delete_msg = async (params, bridge, eventTranslator) => {
   const cached = Number.isFinite(shortId) ? eventTranslator.getCachedMsg(shortId) : null;
   let peer = null;
   if (cached) {
-    peer = cached.group_id
-      ? { chatType: 2, peerUid: String(cached._peerUid || cached.group_id), guildId: "" }
-      : { chatType: cached._chatType || 1, peerUid: String(cached._peerUid || eventTranslator.getUidByUin(cached.user_id) || cached.user_id), guildId: "" };
+    if (cached._chatType === 3) {
+      // 频道消息需要 chatType=3 + guildId，缺一不可
+      peer = { chatType: 3, peerUid: String(cached._peerUid || ""), guildId: String(cached._guildId || "") };
+    } else {
+      peer = cached.group_id
+        ? { chatType: 2, peerUid: String(cached._peerUid || cached.group_id), guildId: "" }
+        : { chatType: cached._chatType || 1, peerUid: String(cached._peerUid || eventTranslator.getUidByUin(cached.user_id) || cached.user_id), guildId: "" };
+    }
   } else if (typeof bridge.session.getMsgMeta === "function") {
     const meta = bridge.session.getMsgMeta(msgId);
     if (meta) {
@@ -485,9 +519,14 @@ handlers.delete_msg = async (params, bridge, eventTranslator) => {
         : { chatType: meta.chatType || 1, peerUid: String(meta.peerUid || meta.peerUin || ""), guildId: "" };
     }
   }
-  if (peer && peer.peerUid) {
+  return peer?.peerUid ? { peer, msgId } : null;
+}
+
+handlers.delete_msg = async (params, bridge, eventTranslator) => {
+  const target = resolveRecallTarget(params, bridge, eventTranslator);
+  if (target) {
     try {
-      await bridge.session.getMsgService().recallMsg(peer, [msgId]);
+      await bridge.session.getMsgService().recallMsg(target.peer, [target.msgId]);
     } catch (e) {
       console.error("[onebot-actions] delete_msg error:", e.message);
     }
@@ -586,7 +625,7 @@ async function sendForwardMsg(messages, destPeer, bridge, eventTranslator) {
     for (const node of messages) {
       const content = extractNodeContent(node);
       if (!content || content.length === 0) continue;
-      const elements = await oneBotToNt(content);
+      const elements = await oneBotToNt(content, null, { strictVideo: true });
       if (!elements.length) continue;
       builtNodes.push({
         uin: node.user_id || node.uin || node.data?.user_id || node.data?.uin || bridge.selfInfo?.uin || 10000,
@@ -722,13 +761,7 @@ handlers.send_group_forward_msg = async (params, bridge, eventTranslator) => {
 
 handlers.send_private_forward_msg = async (params, bridge, eventTranslator) => {
   const userId = String(params.user_id || "");
-  let peerUid = eventTranslator.getUidByUin(userId);
-  if (!peerUid) {
-    try {
-      const result = await bridge.session.getProfileService().getUidByUin("FriendsServiceImpl", [userId]);
-      peerUid = result?.uidInfo?.get(userId) || null;
-    } catch {}
-  }
+  let peerUid = eventTranslator.getUidByUin(userId) || await lookupProfileUid(bridge, userId);
   if (!peerUid) {
     console.warn("[forward] send_private_forward_msg: cannot resolve UID for:", userId);
     peerUid = userId;
@@ -748,66 +781,53 @@ handlers.get_forward_msg = async (params, bridge) => {
 
 handlers.set_group_ban = async (params, bridge) => {
   if (!bridge.session) return null;
-  try {
-    bridge.session.getGroupService().setMemberShutUp(
-      String(params.group_id), [{ uid: String(params.user_id), timeStamp: params.duration || 0 }]
-    );
-  } catch {}
+  // 必须 await：内核拒绝时既不能静默返回成功，也不能留下未处理的 Promise rejection
+  await bridge.session.getGroupService().setMemberShutUp(
+    String(params.group_id), [{ uid: String(params.user_id), timeStamp: params.duration || 0 }]
+  );
   return null;
 };
 
 handlers.set_group_whole_ban = async (params, bridge) => {
   if (!bridge.session) return null;
-  try {
-    bridge.session.getGroupService().setGroupShutUp(String(params.group_id), params.enable !== false);
-  } catch {}
+  await bridge.session.getGroupService().setGroupShutUp(String(params.group_id), params.enable !== false);
   return null;
 };
 
 handlers.set_group_kick = async (params, bridge) => {
   if (!bridge.session) return null;
-  try {
-    bridge.session.getGroupService().kickMember(
-      String(params.group_id), [String(params.user_id)], params.reject_add_request || false
-    );
-  } catch {}
+  await bridge.session.getGroupService().kickMember(
+    String(params.group_id), [String(params.user_id)], params.reject_add_request || false
+  );
   return null;
 };
 
 
 handlers.set_group_admin = async (params, bridge) => {
   if (!bridge.session) return null;
-  try {
-    bridge.session.getGroupService().setMemberRole(
-      String(params.group_id), String(params.user_id), params.enable ? 3 : 2
-    );
-  } catch {}
+  await bridge.session.getGroupService().setMemberRole(
+    String(params.group_id), String(params.user_id), params.enable ? 3 : 2
+  );
   return null;
 };
 
 handlers.set_group_card = async (params, bridge) => {
   if (!bridge.session) return null;
-  try {
-    bridge.session.getGroupService().modifyMemberCardName(
-      String(params.group_id), String(params.user_id), params.card || ""
-    );
-  } catch {}
+  await bridge.session.getGroupService().modifyMemberCardName(
+    String(params.group_id), String(params.user_id), params.card || ""
+  );
   return null;
 };
 
 handlers.set_group_name = async (params, bridge) => {
   if (!bridge.session) return null;
-  try {
-    bridge.session.getGroupService().modifyGroupName(String(params.group_id), params.group_name || "");
-  } catch {}
+  await bridge.session.getGroupService().modifyGroupName(String(params.group_id), params.group_name || "");
   return null;
 };
 
 handlers.set_group_leave = async (params, bridge) => {
   if (!bridge.session) return null;
-  try {
-    bridge.session.getGroupService().quitGroup(String(params.group_id));
-  } catch {}
+  await bridge.session.getGroupService().quitGroup(String(params.group_id));
   return null;
 };
 
@@ -930,29 +950,11 @@ handlers.send_like = async (params, bridge, eventTranslator) => {
   if (!bridge.session) return null;
   const userId = String(params.user_id || "");
   const times = Math.min(params.times || 1, 20);
-  let uid = eventTranslator.getUidByUin(userId);
-  if (!uid) {
-    try {
-      const r = await withTimeout(
-        bridge.session.getProfileService().getUidByUin("FriendsServiceImpl", [userId]),
-        5000
-      );
-      uid = r?.uidInfo?.get(userId);
-      if (uid) eventTranslator.recordUinUid(userId, uid);
-    } catch {}
-  }
+  const uid = eventTranslator.getUidByUin(userId) ||
+    await lookupProfileUid(bridge, userId, { cache: eventTranslator, timeoutMs: 5000 });
   if (!uid) return null;
   try {
-    const profileLikeService = bridge.session.getProfileLikeService();
-    const result = await withTimeout(
-      profileLikeService.setBuddyProfileLike({
-        friendUid: uid,
-        sourceId: 71,
-        doLikeCount: times,
-        doLikeTollCount: 0,
-      }),
-      5000
-    );
+    const result = await withTimeout(sendProfileLike(bridge, uid, times), 5000);
     if (result?.result !== 0) {
       console.warn("[onebot-actions] send_like failed:", result?.errMsg || "unknown error");
     }
@@ -1169,8 +1171,8 @@ handlers.get_group_file_url = async (params, bridge) => {
     return { url: "" };
   }
 };
-handlers.upload_group_file = async (params, bridge, eventTranslator) => {
-  const groupId = String(params.group_id || "");
+
+async function uploadFile(peer, params, bridge, eventTranslator) {
   const file = params.file || "";
   const name = params.name || path.basename(file) || "file";
   if (!file) throw new Error("Missing 'file' parameter");
@@ -1187,7 +1189,6 @@ handlers.upload_group_file = async (params, bridge, eventTranslator) => {
       throw new Error(`File not found or unreadable: ${file}`);
     }
   }
-  const peer = { chatType: 2, peerUid: groupId, guildId: "" };
   // Wrap with timeout — sendMsg may hang for large file uploads while BDH
   // processes the upload asynchronously.  Return message_id: 0 on timeout
   // so the caller always gets a deterministic response.
@@ -1198,51 +1199,25 @@ handlers.upload_group_file = async (params, bridge, eventTranslator) => {
     );
   } catch (e) {
     if (e.message === "timeout") {
-      console.warn("[onebot-actions] upload_group_file: sendMsg timed out, file may still be uploading via BDH");
+      const action = peer.chatType === 2 ? "upload_group_file" : "upload_private_file";
+      console.warn(`[onebot-actions] ${action}: sendMsg timed out, file may still be uploading via BDH`);
       return { message_id: 0 };
     }
     throw e;
   }
+}
+
+handlers.upload_group_file = async (params, bridge, eventTranslator) => {
+  const peer = { chatType: 2, peerUid: String(params.group_id || ""), guildId: "" };
+  return uploadFile(peer, params, bridge, eventTranslator);
 };
 
 handlers.upload_private_file = async (params, bridge, eventTranslator) => {
   const userId = String(params.user_id || "");
-  let peerUid = eventTranslator.getUidByUin(userId);
-  if (!peerUid) {
-    try {
-      const r = await bridge.session.getProfileService().getUidByUin("FriendsServiceImpl", [userId]);
-      peerUid = r?.uidInfo?.get(userId) || userId;
-    } catch {}
-  }
-  const file = params.file || "";
-  const name = params.name || path.basename(file) || "file";
-  if (!file) throw new Error("Missing 'file' parameter");
-  const resolved = await resolveMediaFile(file);
-  if (!resolved) {
-    if (file.startsWith("http://") || file.startsWith("https://")) {
-      throw new Error(`Failed to download file from URL: ${file.substring(0, 200)}`);
-    } else if (file.startsWith("file://")) {
-      throw new Error(`File not found or unreadable: ${file.slice(7)}`);
-    } else if (file.startsWith("base64://")) {
-      throw new Error("Failed to decode base64 file data");
-    } else {
-      throw new Error(`File not found or unreadable: ${file}`);
-    }
-  }
-  const peer = { chatType: 1, peerUid: peerUid || userId, guildId: "" };
-  try {
-    return await withTimeout(
-      sendMessage(peer, [{ type: "file", data: { file, name } }], bridge, eventTranslator),
-      30000
-    );
-  } catch (e) {
-    if (e.message === "timeout") {
-      console.warn("[onebot-actions] upload_private_file: sendMsg timed out, file may still be uploading via BDH");
-      return { message_id: 0 };
-    }
-    throw e;
-  }
+  const peerUid = eventTranslator.getUidByUin(userId) || await lookupProfileUid(bridge, userId) || userId;
+  return uploadFile({ chatType: 1, peerUid, guildId: "" }, params, bridge, eventTranslator);
 };
+
 handlers.move_group_file = async (params, bridge) => {
   if (!bridge.session) throw new Error("Session not ready");
   const groupCode = String(params.group_id || "");
@@ -1407,4 +1382,4 @@ handlers.friend_poke = async (params, bridge, eventTranslator) => {
   return null;
 };
 
-module.exports = { handlers };
+module.exports = { handlers, sendMessage, resolveRecallTarget, lookupProfileUid, sendProfileLike };

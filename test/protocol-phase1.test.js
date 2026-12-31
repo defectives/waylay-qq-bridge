@@ -24,11 +24,11 @@ const { parseConfig } = require("../src/index");
 const { BridgeServer } = require("../src/server");
 const { BinaryWriter, BinaryReader, TlvPackBuilder, Prefix, parseTlvMap } = require("../src/protocol/binary");
 const { teaEncrypt, teaDecrypt, aesGcmEncrypt, aesGcmDecrypt, createEcdhSession, md5 } = require("../src/protocol/crypto");
-const { encodePb, decodePb } = require("../src/protocol/pb");
+const { encodePb, decodePb, encodeVarint, PbWriter } = require("../src/protocol/pb");
 const { DEFAULT_LINUX_APP_INFO, normalizeAppInfo, buildQua, getNtLoginPlatform } = require("../src/protocol/app-info");
 const { SessionStore } = require("../src/protocol/session-store");
 const { SignClient, LINUX_SIGN_COMMANDS } = require("../src/protocol/sign");
-const { RequestType, EncryptType, EMPTY_KEY, encodeSsoPacket, decodeSsoPacket } = require("../src/protocol/sso");
+const { RequestType, EncryptType, EMPTY_KEY, MAX_INFLATED_PAYLOAD, encodeSsoPacket, decodeSsoPacket } = require("../src/protocol/sso");
 const { MsfTransport } = require("../src/protocol/transport");
 const { QRCodeState } = require("../src/protocol/wtlogin");
 const { encodeOidb, decodeOidb, decodeKickNT } = require("../src/protocol/system");
@@ -123,6 +123,52 @@ describe("Protocol Phase 1 primitives", () => {
     assert.deepEqual(map.get(0x33), Buffer.from([0xde, 0xad, 0xbe, 0xef]));
     assert.equal(r.remaining, 0);
     assert.equal(parseTlvMap(tlv.toBuffer()).size, 2);
+  });
+
+  test("PbWriter preserves ordering and nested snapshot semantics", () => {
+    const large = Buffer.alloc(1024 * 1024, 0x5a);
+    const encoded = encodePb((w) => {
+      w.varint(1, 7);
+      w.bytes(2, large);
+      w.string(3, "after");
+      w.message(4, (m) => {
+        m.bytes(1, large);
+        m.varint(2, 9);
+      });
+    });
+    const decoded = decodePb(encoded);
+    assert.equal(decoded.varint(1), 7n);
+    assert.deepEqual(decoded.bytes(2), large);
+    assert.equal(decoded.string(3), "after");
+    assert.deepEqual(decoded.message(4).bytes(1), large);
+    assert.equal(decoded.message(4).varint(2), 9n);
+
+    const input = Buffer.alloc(4096, 0x41);
+    const writer = new PbWriter();
+    writer.message(1, (sub) => sub.bytes(1, input));
+    input.fill(0x42);
+    const snapshot = decodePb(writer.toBuffer()).message(1).bytes(1);
+    assert.equal(snapshot[0], 0x41);
+    assert.equal(snapshot[snapshot.length - 1], 0x41);
+
+    const self = new PbWriter();
+    self.varint(1, 1);
+    self.message(2, self);
+    assert.deepEqual(self.toBuffer(), Buffer.from("080112020801", "hex"));
+  });
+
+  test("varint entry points share uint64 bounds and signed-complement behavior", () => {
+    const max = 0xffffffffffffffffn;
+    assert.equal(encodeVarint(max).length, 10);
+    assert.equal(decodePb(encodePb((w) => w.varint(1, max))).varint(1), max);
+    assert.equal(decodePb(encodePb((w) => w.varint(1, -1))).varint(1), max);
+    assert.throws(() => encodeVarint(1n << 70n), /uint64 range/);
+    assert.throws(() => encodePb((w) => w.varint(1, 1n << 70n)), /uint64 range/);
+    const writer = new PbWriter();
+    writer.varint(1, 1);
+    assert.throws(() => writer.sint(2, 1n << 63n), /uint64 range/);
+    writer.varint(3, 7);
+    assert.deepEqual(writer.toBuffer(), Buffer.from("08011807", "hex"));
   });
 
   test("QQ TEA encrypt/decrypt round-trip across sizes 0..64 and 4096 + wrong key rejection", () => {
@@ -390,6 +436,111 @@ describe("Protocol Phase 1 primitives", () => {
     assert.equal(pushes.length, 1);
 
     transport.disconnect();
+  });
+
+  test("MsfTransport resets push dedup on reconnect and ignores late old-socket data", async () => {
+    let createCalls = 0;
+    const sockets = [];
+    const transport = new MsfTransport({
+      createSocket: () => {
+        createCalls += 1;
+        const socket = new MockSocket();
+        sockets.push(socket);
+        queueMicrotask(() => socket.emit("connect"));
+        return socket;
+      },
+    });
+    try {
+      await transport.connect();
+      const pushes = [];
+      transport.on("push", (sso) => pushes.push(sso.payload.toString("utf8")));
+      const frame = (payload) => buildServerSsoFrame({
+        authFlag: EncryptType.None,
+        sequence: 41,
+        command: "trpc.msg.olpush.OlPushService.MsgPush",
+        payload: Buffer.from(payload),
+      });
+      sockets[0].emit("data", frame("old"));
+      sockets[0].emit("data", frame("old"));
+      assert.deepEqual(pushes, ["old"]);
+
+      transport.disconnect();
+      await transport.connect();
+      assert.equal(createCalls, 2);
+      sockets[0].emit("data", frame("late-old"));
+      sockets[1].emit("data", frame("new"));
+      assert.deepEqual(pushes, ["old", "new"]);
+    } finally {
+      transport.disconnect();
+    }
+  });
+
+  test("connect triggered from a connect listener establishes a fresh socket", async () => {
+    const sockets = [];
+    const transport = new MsfTransport({
+      createSocket: () => {
+        const socket = new MockSocket();
+        sockets.push(socket);
+        queueMicrotask(() => socket.emit("connect"));
+        return socket;
+      },
+    });
+    try {
+      transport.once("connect", () => {
+        transport.disconnect();
+        transport.connect().catch(() => {});
+      });
+      await transport.connect();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(sockets.length, 2);
+      assert.equal(transport.connected, true);
+      assert.equal(transport.socket, sockets[1]);
+    } finally {
+      transport.disconnect();
+    }
+  });
+
+  test("decodeSsoPacket rejects inflated payloads larger than the limit", () => {
+    const frame = buildServerSsoFrame({
+      authFlag: EncryptType.None,
+      sequence: 1,
+      command: "bomb",
+      payload: Buffer.alloc(MAX_INFLATED_PAYLOAD + 1),
+      compressed: true,
+    });
+    assert.throws(
+      () => decodeSsoPacket(frame.subarray(4), EMPTY_KEY),
+      /maximum inflated size/
+    );
+  });
+
+  test("MsfTransport reassembles a large payload split into tiny chunks", async () => {
+    const socket = new MockSocket();
+    const transport = new MsfTransport({
+      createSocket: () => {
+        queueMicrotask(() => socket.emit("connect"));
+        return socket;
+      },
+    });
+    try {
+      await transport.connect();
+      const pushes = [];
+      transport.on("push", (sso) => pushes.push(sso));
+      const payload = Buffer.alloc(4 * 1024 * 1024, 0x5a);
+      const frame = buildServerSsoFrame({
+        authFlag: EncryptType.None,
+        sequence: 99,
+        command: "trpc.msg.olpush.OlPushService.MsgPush",
+        payload,
+      });
+      for (let offset = 0; offset < frame.length; offset += 65) {
+        socket.emit("data", frame.subarray(offset, Math.min(offset + 65, frame.length)));
+      }
+      assert.equal(pushes.length, 1);
+      assert.equal(pushes[0].payload.length, payload.length);
+    } finally {
+      transport.disconnect();
+    }
   });
 });
 
